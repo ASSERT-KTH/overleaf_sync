@@ -29,6 +29,8 @@ MODES
       applyOtUpdate, so unchanged text is never deleted and re-inserted
     - on a rejected op or a reconnect, the doc is re-joined and the local
       file 3-way merged onto the server content
+    - at process startup, an existing local file is never overwritten by a
+      differing server version; its local diff is pushed after connection
     - stops if the output folder is moved or replaced
 
   Listen (--listen): Overleaf → local only, no pushes.
@@ -1051,7 +1053,10 @@ class OverleafSync:
                     "version": version,
                     "path": pathname,
                 }
-            if not initial and out_path.exists():
+            # An existing local file may contain edits made while the sync was
+            # stopped, not just during a reconnect.  Never overwrite it merely
+            # because this is the initial connection.
+            if out_path.exists():
                 local_content = out_path.read_text(encoding="utf-8")
                 if local_content != server_content:
                     if old_content is not None and local_content == old_content and not inflight:
@@ -1061,15 +1066,20 @@ class OverleafSync:
                         out_path.write_text(server_content, encoding="utf-8")
                         print(f"  {_ts()} [sync] stale local {pathname} → updated to v{version}", flush=True)
                     else:
-                        # Local has genuine edits relative to the pre-disconnect
-                        # state (or old_content is unknown).  Merge them on top
-                        # of the server content so no edits are lost.
-                        print(f"  {_ts()} [sync] local edit pending on {pathname} — merging...", flush=True)
-                        merged = merge3(merge_base or "", local_content, server_content)
+                        # Local differs from the pre-disconnect state, or there
+                        # is no saved base because the process just started.
+                        print(f"  {_ts()} [sync] local edit pending on {pathname} — preserving...", flush=True)
+                        if merge_base is not None:
+                            merged = merge3(merge_base, local_content, server_content)
+                        else:
+                            # At process startup there is no last-synced base.
+                            # Keeping the local file intact preserves its edits;
+                            # the poll loop will compute and push that full diff.
+                            merged = local_content
                         # Keep in-memory state = server_content so the poll loop
                         # will diff (server → merged) and push to Overleaf.
                         out_path.write_text(merged, encoding="utf-8")
-                        print(f"  {_ts()} [sync] merged local edits for {pathname}", flush=True)
+                        print(f"  {_ts()} [sync] preserved local edits for {pathname}", flush=True)
                     continue
             out_path.write_text(server_content, encoding="utf-8")
             if initial:
