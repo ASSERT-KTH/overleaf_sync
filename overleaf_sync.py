@@ -21,6 +21,8 @@ MODES
 -----
   Sync (default), Overleaf ↔ local:
     - joins every doc of the project and writes it to the output folder
+    - creates Overleaf folders/documents for local text files that do not yet
+      exist remotely (including nested \\input and bibliography files)
     - remote ops (otUpdateApplied) are applied in memory and merged into
       the local file, keeping not-yet-pushed local edits
     - local files are polled every 0.5 s by path (survives editors that
@@ -583,6 +585,26 @@ class TrackingSocketIOClient:
         self._handlers.pop("joinProjectResponse", None)
         return result
 
+    def create_folder(self, parent_folder_id: str, name: str) -> dict:
+        """Create a project folder via the same REST endpoint as the browser."""
+        response = self._base.session.session.post(
+            f"https://www.overleaf.com/project/{self._base.project_id}/folder",
+            json={"name": name, "parent_folder_id": parent_folder_id},
+            headers=self._base.session._json_headers(),
+        )
+        response.raise_for_status()
+        return response.json()
+
+    def create_doc(self, parent_folder_id: str, name: str) -> dict:
+        """Create an empty editable document in a project folder."""
+        response = self._base.session.session.post(
+            f"https://www.overleaf.com/project/{self._base.project_id}/doc",
+            json={"name": name, "parent_folder_id": parent_folder_id},
+            headers=self._base.session._json_headers(),
+        )
+        response.raise_for_status()
+        return response.json()
+
     def join_doc(self, doc_id):
         lines, version = self._base.join_doc(doc_id)
         return [decode_doc_line(line) for line in lines], version
@@ -598,23 +620,37 @@ class TrackingSocketIOClient:
 # ---------------------------------------------------------------------------
 
 def collect_docs_from_project(project_data: dict) -> dict[str, str]:
-    """
-    Extract {doc_id: pathname} by walking the rootFolder tree returned by
-    the joinProject WebSocket event. Works for any project regardless of
-    edit history depth.
-    """
-    def _recurse(folder: dict, prefix: str) -> dict[str, str]:
-        out = {}
-        for doc in folder.get("docs", []):
-            out[doc["_id"]] = prefix + doc["name"]
-        for sub in folder.get("folders", []):
-            out.update(_recurse(sub, prefix + sub["name"] + "/"))
-        return out
+    """Extract {doc_id: pathname} from the project's folder tree."""
+    return {file["id"]: pathname for pathname, file in collect_project_files(project_data).items()}
 
-    docs: dict[str, str] = {}
+
+def collect_project_files(project_data: dict) -> dict[str, dict[str, str]]:
+    """Extract {pathname: {"id": doc_id, "parent": folder_id}} from the tree."""
+    out: dict[str, dict[str, str]] = {}
+
+    def _recurse(folder: dict, prefix: str) -> None:
+        for doc in folder.get("docs", []):
+            out[prefix + doc["name"]] = {"id": doc["_id"], "parent": folder["_id"]}
+        for sub in folder.get("folders", []):
+            _recurse(sub, prefix + sub["name"] + "/")
+
     for root in project_data.get("rootFolder", []):
-        docs.update(_recurse(root, ""))
-    return docs
+        _recurse(root, "")
+    return out
+
+
+def collect_folders_from_project(project_data: dict) -> dict[str, str]:
+    """Extract {pathname: folder_id}; the empty pathname is the root folder."""
+    out: dict[str, str] = {}
+
+    def _recurse(folder: dict, prefix: str) -> None:
+        out[prefix.rstrip("/")] = folder["_id"]
+        for sub in folder.get("folders", []):
+            _recurse(sub, prefix + sub["name"] + "/")
+
+    for root in project_data.get("rootFolder", []):
+        _recurse(root, "")
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -998,6 +1034,44 @@ class OverleafSync:
             out_path.write_text(merge3(base, local, server_content), encoding="utf-8")
         print(f"  [sync] re-synced to server v{new_v}, local edits kept", flush=True)
 
+    def _local_text_paths(self) -> list[Path]:
+        """Local UTF-8 documents; binary assets have a separate upload API."""
+        paths = []
+        for path in self.output_dir.rglob("*"):
+            if not path.is_file():
+                continue
+            try:
+                path.read_text(encoding="utf-8")
+            except UnicodeDecodeError:
+                continue
+            paths.append(path)
+        return paths
+
+    def _ensure_remote_docs(self, ws, project_data: dict) -> dict[str, str]:
+        """Create missing local text files in Overleaf before joining docs."""
+        folders = collect_folders_from_project(project_data)
+        docs = collect_docs_from_project(project_data)
+        remote_paths = set(docs.values())
+        for path in sorted(self._local_text_paths()):
+            try:
+                pathname = path.resolve().relative_to(self.output_dir.resolve()).as_posix()
+            except ValueError:
+                raise ValueError(f"local file is outside the output directory: {path}") from None
+            if pathname in remote_paths:
+                continue
+            parent_path = path.parent.relative_to(self.output_dir).as_posix()
+            parent_path = "" if parent_path == "." else parent_path
+            parts = parent_path.split("/") if parent_path else []
+            for depth in range(len(parts) + 1):
+                folder_path = "/".join(parts[:depth])
+                if folder_path not in folders:
+                    folder = ws.create_folder(folders["/".join(parts[:depth - 1])], parts[depth - 1])
+                    folders[folder_path] = folder["_id"]
+            doc = ws.create_doc(folders[parent_path], path.name)
+            docs[doc["_id"]] = pathname
+            print(f"  {_ts()} created overleaf doc  {pathname}", flush=True)
+        return docs
+
     def _disconnect_ws(self):
         self._ws_ready.clear()
         ws = self._ws
@@ -1032,6 +1106,7 @@ class OverleafSync:
             raise RuntimeError("no documents found in project")
 
         self.output_dir.mkdir(parents=True, exist_ok=True)
+        docs = self._ensure_remote_docs(ws, project_data)
 
         for doc_id, pathname in sorted(docs.items(), key=lambda x: x[1]):
             lines, version = ws.join_doc(doc_id)

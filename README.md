@@ -15,6 +15,7 @@ This project uses the Overleaf real-time collaboration protocol and speaks it di
 Early MVP. The core sync loop is fully working:
 
 - reads the current document state from Overleaf
+- creates missing remote folders and documents for local text files, including nested `\input` files
 - applies agent edits via `applyOtUpdate` (insert / delete ops)
 - polls for remote changes and merges them locally
 - triggers LaTeX compile on demand
@@ -23,7 +24,8 @@ Startup is non-destructive: an existing local file that differs from Overleaf
 is kept intact, and its diff is pushed after connecting. Reconnects instead
 use the saved pre-disconnect state for a three-way merge.
 
-Not yet covered: folder operations.
+Not yet covered: live discovery of documents created after startup, binary asset
+updates, renaming, moving, or deleting files.
 
 ## Usage
 
