@@ -687,7 +687,11 @@ class OverleafListener:
     No model, no editing — purely Overleaf → local filesystem.
     """
 
-    def __init__(self, project_id: str, session_cookie: str, output_dir: str):
+    def _accept_path(self, pathname: str) -> bool:
+        return not self.tex_only or Path(pathname).suffix == ".tex"
+
+    def __init__(self, project_id: str, session_cookie: str, output_dir: str, tex_only: bool = False):
+        self.tex_only = tex_only
         self.project_id = project_id
         self.session_cookie = session_cookie
         self.output_dir = Path(output_dir)
@@ -740,6 +744,8 @@ class OverleafListener:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         print(f"\nSyncing {len(docs)} document(s) → {self.output_dir}/\n")
         for doc_id, pathname in sorted(docs.items(), key=lambda x: x[1]):
+            if not self._accept_path(pathname):
+                continue
             lines, version = self._ws.join_doc(doc_id)
             content = "\n".join(lines)
             with self._lock:
@@ -783,7 +789,11 @@ class OverleafSync:
 
     POLL_INTERVAL = 0.5  # seconds between local file checks
 
-    def __init__(self, project_id: str, session_cookie: str, output_dir: str):
+    def _accept_path(self, pathname: str) -> bool:
+        return not self.tex_only or Path(pathname).suffix == ".tex"
+
+    def __init__(self, project_id: str, session_cookie: str, output_dir: str, tex_only: bool = False):
+        self.tex_only = tex_only
         self.project_id = project_id
         self.session_cookie = session_cookie
         self.output_dir = Path(output_dir)
@@ -1038,7 +1048,7 @@ class OverleafSync:
         """Local UTF-8 documents; binary assets have a separate upload API."""
         paths = []
         for path in self.output_dir.rglob("*"):
-            if not path.is_file():
+            if not self._accept_path(path.name) or not path.is_file():
                 continue
             try:
                 path.read_text(encoding="utf-8")
@@ -1109,6 +1119,8 @@ class OverleafSync:
         docs = self._ensure_remote_docs(ws, project_data)
 
         for doc_id, pathname in sorted(docs.items(), key=lambda x: x[1]):
+            if not self._accept_path(pathname):
+                continue
             lines, version = ws.join_doc(doc_id)
             server_content = "\n".join(lines)
             out_path = self.output_dir / pathname
@@ -1237,6 +1249,8 @@ def main():
                         help="Firefox profile directory to read cookies.sqlite from")
     parser.add_argument("--cookie-db", default=None,
                         help="Path to a specific Firefox cookies.sqlite database")
+    parser.add_argument("--tex-only", action="store_true",
+                        help="Sync only files with the .tex extension (both directions)")
     parser.add_argument("--listen", action="store_true",
                         help="Passive mode: Overleaf → local folder, read-only")
     parser.add_argument("--output-dir", default=None,
@@ -1278,12 +1292,14 @@ def main():
             project_id=args.project_id,
             session_cookie=session_cookie,
             output_dir=args.output_dir,
+            tex_only=args.tex_only,
         ).run()
     else:
         OverleafSync(
             project_id=args.project_id,
             session_cookie=session_cookie,
             output_dir=args.output_dir,
+            tex_only=args.tex_only,
         ).run()
 
 

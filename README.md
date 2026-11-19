@@ -35,6 +35,10 @@ pip install requests websocket-client
 python3 overleaf_sync.py <project_id>
 ```
 
+Use `python3 overleaf_sync.py <project_id> --tex-only` to sync only `.tex`
+files in both directions, including nested folders. Other files are left alone.
+The option also works with `--listen`; without it, all text documents are synced.
+
 Get `overleaf_session2` from your browser cookies while logged in to overleaf.com. Get `project_id` from the URL (`/project/<id>`).
 
 ## Live concurrent editing
