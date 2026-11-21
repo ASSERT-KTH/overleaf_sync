@@ -23,6 +23,8 @@ MODES
     - joins every doc of the project and writes it to the output folder
     - creates Overleaf folders/documents for local text files that do not yet
       exist remotely (including nested \\input and bibliography files)
+    - never syncs anything under .git, LaTeX build outputs (.aux, .log,
+      .out, ...) or paths ignored by git (.gitignore, global excludes)
     - remote ops (otUpdateApplied) are applied in memory and merged into
       the local file, keeping not-yet-pushed local edits
     - local files are polled every 0.5 s by path (survives editors that
@@ -616,6 +618,55 @@ class TrackingSocketIOClient:
 
 
 # ---------------------------------------------------------------------------
+# Local exclusion: never sync git internals, build outputs or ignored files
+# ---------------------------------------------------------------------------
+
+LATEX_BUILD_SUFFIXES = {
+    ".aux", ".log", ".out", ".toc", ".lof", ".lot", ".bbl", ".blg", ".fls",
+    ".fdb_latexmk", ".synctex", ".nav", ".snm", ".vrb", ".xdv", ".dvi",
+    ".bcf", ".run.xml", ".idx", ".ilg", ".ind",
+}
+
+
+def excluded_paths(root: Path, pathnames: list[str]) -> set[str]:
+    """
+    The subset of `pathnames` (posix, relative to `root`) that must never be
+    synced: anything with a `.git` component, LaTeX build outputs, and paths
+    git ignores (when `root` is inside a git work tree).
+    """
+    excluded = {
+        p for p in pathnames
+        if ".git" in p.split("/")
+        or any(p.endswith(s) for s in LATEX_BUILD_SUFFIXES)
+        or p.endswith(".synctex.gz")
+    }
+    rest = [p for p in pathnames if p not in excluded]
+    if not rest:
+        return excluded
+    git = ["git", "-C", str(root)]
+    try:
+        top = subprocess.run(git + ["rev-parse", "--show-toplevel"], capture_output=True, text=True)
+        if top.returncode != 0:  # not a git work tree
+            return excluded
+        # A parent repo that ignores the whole sync folder says nothing about
+        # the files inside it.
+        if Path(top.stdout.strip()).resolve() != root.resolve() and subprocess.run(
+            git + ["check-ignore", "-q", "."], capture_output=True
+        ).returncode == 0:
+            return excluded
+        res = subprocess.run(
+            git + ["check-ignore", "-z", "--stdin"],
+            input="\0".join(rest) + "\0", capture_output=True, text=True,
+        )
+    except FileNotFoundError:  # git not installed
+        return excluded
+    # 0: some ignored, 1: none ignored
+    if res.returncode == 0:
+        excluded.update(p for p in res.stdout.split("\0") if p)
+    return excluded
+
+
+# ---------------------------------------------------------------------------
 # Project doc-tree helpers
 # ---------------------------------------------------------------------------
 
@@ -1055,7 +1106,9 @@ class OverleafSync:
             except UnicodeDecodeError:
                 continue
             paths.append(path)
-        return paths
+        rel = {p.relative_to(self.output_dir).as_posix(): p for p in paths}
+        excluded = excluded_paths(self.output_dir, list(rel))
+        return [p for r, p in rel.items() if r not in excluded]
 
     def _ensure_remote_docs(self, ws, project_data: dict) -> dict[str, str]:
         """Create missing local text files in Overleaf before joining docs."""
@@ -1117,9 +1170,10 @@ class OverleafSync:
 
         self.output_dir.mkdir(parents=True, exist_ok=True)
         docs = self._ensure_remote_docs(ws, project_data)
+        excluded = excluded_paths(self.output_dir, list(docs.values()))
 
         for doc_id, pathname in sorted(docs.items(), key=lambda x: x[1]):
-            if not self._accept_path(pathname):
+            if not self._accept_path(pathname) or pathname in excluded:
                 continue
             lines, version = ws.join_doc(doc_id)
             server_content = "\n".join(lines)
