@@ -39,7 +39,32 @@ Use `python3 overleaf_sync.py <project_id> --tex-only` to sync only `.tex`
 files in both directions, including nested folders. Other files are left alone.
 The option also works with `--listen`; without it, all text documents are synced.
 
-Get `overleaf_session2` from your browser cookies while logged in to overleaf.com. Get `project_id` from the URL (`/project/<id>`).
+Get `overleaf_session2` from your browser cookies while logged in to overleaf.com
+and pass it as `--cookie`, `$OVERLEAF_COOKIE`, or put it in `~/.config/overleaf/cookie`
+(Firefox's cookie jar is read last). Get `project_id` from the URL (`/project/<id>`).
+
+## Overleaf as a private backup remote
+
+`overleaf_remote.py` gives any git repository a private remote on Overleaf, for agents
+that must not leave work without a remote copy:
+
+```bash
+overleaf_remote.py create [REPO] [--name NAME] [--json]  # new project + remote `overleaf` + first backup
+overleaf_remote.py push [REPO]                           # back up again; silent when nothing changed
+overleaf_remote.py info [REPO] --json                    # project id, web URL, git URL
+```
+
+- 🌱 Overleaf seeds every new project with its own root commit, accepts only the
+  branch `main` and refuses force pushes, so a plain `git push overleaf` fails.
+  `push` instead sends a commit whose tree is the local HEAD's and whose parents are
+  Overleaf's tip and every local branch tip: all history is kept, nothing local is rewritten.
+- 🛑 If someone edited the project on Overleaf, `push` exits 3 and asks to
+  `git merge overleaf/main` first; Overleaf edits are never overwritten.
+- 🔑 `create` mints an Overleaf git token (`POST /oauth/personal-access-tokens`) when
+  no credential for `git.overleaf.com` works on the host, and stores it with
+  `git credential-store --file ~/.config/overleaf/git-credentials`.
+- Exit codes: 1 error, 2 usage, 3 Overleaf has edits not in the repository,
+  4 session cookie missing or expired.
 
 ## Live concurrent editing
 

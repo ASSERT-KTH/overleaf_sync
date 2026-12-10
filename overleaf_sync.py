@@ -42,7 +42,8 @@ MODES
 AUTH
 ----
   The overleaf_session2 cookie, from the first of:
-    --cookie, $OVERLEAF_COOKIE, Firefox cookies.sqlite (default profile,
+    --cookie, $OVERLEAF_COOKIE, the file $OVERLEAF_COOKIE_FILE or
+    ~/.config/overleaf/cookie, Firefox cookies.sqlite (default profile,
     or --firefox-profile / --cookie-db)
 
 Dependencies: pip install requests websocket-client
@@ -153,6 +154,20 @@ def _default_firefox_profile_dir() -> Path | None:
     return dbs[0].parent if dbs else None
 
 
+COOKIE_FILE = Path.home() / ".config" / "overleaf" / "cookie"
+
+
+def read_cookie_file() -> str | None:
+    """overleaf_session2 from $OVERLEAF_COOKIE_FILE or ~/.config/overleaf/cookie, if set."""
+    path = Path(os.environ.get("OVERLEAF_COOKIE_FILE") or COOKIE_FILE).expanduser()
+    try:
+        text = path.read_text().strip()
+    except OSError:
+        return None
+    m = re.search(r"overleaf_session2=([^;\s]+)", text)
+    return m.group(1) if m else (text or None)
+
+
 def load_overleaf_cookie(
     explicit_cookie: str | None = None,
     firefox_profile: str | None = None,
@@ -162,7 +177,9 @@ def load_overleaf_cookie(
     Resolve overleaf_session2, preferring:
       1. explicit_cookie argument
       2. OVERLEAF_COOKIE env var
-      3. Firefox cookies.sqlite
+      3. the file $OVERLEAF_COOKIE_FILE, else ~/.config/overleaf/cookie
+         (the bare value, or overleaf_session2=<value>)
+      4. Firefox cookies.sqlite
     """
     if explicit_cookie:
         return explicit_cookie
@@ -170,6 +187,10 @@ def load_overleaf_cookie(
     env_cookie = os.environ.get("OVERLEAF_COOKIE")
     if env_cookie:
         return env_cookie
+
+    file_cookie = read_cookie_file()
+    if file_cookie:
+        return file_cookie
 
     candidates: list[Path] = []
     if cookie_db:
@@ -191,6 +212,7 @@ def load_overleaf_cookie(
             "Tried:\n"
             "  --cookie\n"
             "  $OVERLEAF_COOKIE\n"
+            f"  $OVERLEAF_COOKIE_FILE or {COOKIE_FILE}\n"
             "  Firefox cookies.sqlite\n"
             "Pass --cookie explicitly or use --firefox-profile / --cookie-db."
         )
