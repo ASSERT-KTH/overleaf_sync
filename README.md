@@ -52,7 +52,14 @@ that must not leave work without a remote copy:
 overleaf_remote.py create [REPO] [--name NAME] [--json]  # new project + remote `overleaf` + first backup
 overleaf_remote.py push [REPO]                           # back up again; silent when nothing changed
 overleaf_remote.py info [REPO] --json                    # project id, web URL, git URL
+overleaf_remote.py keepalive                             # extend the cookie file's session
 ```
+
+- 🍪 Overleaf's session cookie is rolling: each request moves its expiry 5 days
+  ahead, same value. `keepalive`, run from a scheduler more often than that, keeps the
+  session in `~/.config/overleaf/cookie` alive without a browser, saving the cookie if
+  Overleaf rotates it. Once expired (exit 4) only a fresh browser login helps:
+  password login is behind reCAPTCHA.
 
 - 🌱 Overleaf seeds every new project with its own root commit, accepts only the
   branch `main` and refuses force pushes, so a plain `git push overleaf` fails.

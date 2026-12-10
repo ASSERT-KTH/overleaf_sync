@@ -108,3 +108,26 @@ def test_project_id_parsing():
     assert orr.project_id_of(f"https://git.overleaf.com/{pid}") == pid
     assert orr.project_id_of(f"https://git:tok@git.overleaf.com/{pid}") == pid
     assert orr.project_id_of("git@github.com:x/y.git") is None
+
+
+@pytest.mark.parametrize("old, expected", [
+    ("OLD\n", "NEW\n"),
+    ("overleaf_session2=OLD; other=1\n", "overleaf_session2=NEW; other=1\n"),
+])
+def test_save_cookie_through_symlink(tmp_path, monkeypatch, old, expected):
+    real = tmp_path / "real-cookie"
+    real.write_text(old)
+    real.chmod(0o600)
+    link = tmp_path / "cookie"
+    link.symlink_to(real)
+    monkeypatch.setenv("OVERLEAF_COOKIE_FILE", str(link))
+    orr.save_cookie("NEW")
+    assert link.is_symlink() and real.read_text() == expected
+    assert real.stat().st_mode & 0o777 == 0o600
+    from overleaf_sync import read_cookie_file
+    assert read_cookie_file() == "NEW"
+
+
+def test_keepalive_without_cookie_file(tmp_path, monkeypatch):
+    monkeypatch.setenv("OVERLEAF_COOKIE_FILE", str(tmp_path / "missing"))
+    assert orr.main(["keepalive"]) == orr.EXIT_AUTH

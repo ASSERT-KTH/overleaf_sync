@@ -8,6 +8,7 @@ USAGE
   overleaf_remote.py create [REPO] [--name NAME] [--remote overleaf] [--no-push] [--json]
   overleaf_remote.py push   [REPO] [--remote overleaf] [--json]
   overleaf_remote.py info   [REPO] [--remote overleaf] [--json]
+  overleaf_remote.py keepalive [--json]
 
   create  makes a new private Overleaf project (named after the repository
           folder unless --name), adds it as git remote `overleaf`
@@ -20,6 +21,10 @@ USAGE
           Local branches and history are never rewritten. Silent when
           everything is already backed up.
   info    prints the remote's project id, web and git URLs.
+  keepalive  makes one request with the cookie file's session, which
+          Overleaf then keeps 5 more days, and saves the cookie if Overleaf
+          rotated it. Run it from a scheduler more often than every 5 days;
+          silent unless the cookie was rotated; exit 4 once it has expired.
 
   A plain `git push overleaf` is refused by Overleaf (it always seeds a
   project with its own root commit and forbids force pushes): use `push`.
@@ -124,13 +129,37 @@ def info(repo: Path, remote: str) -> dict:
 # Overleaf web API (needs the session cookie)
 # ---------------------------------------------------------------------------
 
+def cookie_path() -> Path:
+    """The cookie file overleaf_sync.read_cookie_file reads, symlinks resolved."""
+    from overleaf_sync import COOKIE_FILE
+
+    return Path(os.environ.get("OVERLEAF_COOKIE_FILE") or COOKIE_FILE).expanduser().resolve()
+
+
+def save_cookie(value: str) -> None:
+    """Atomically replace the cookie in its file, keeping an `overleaf_session2=` prefix if any."""
+    path = cookie_path()
+    old = path.read_text() if path.exists() else ""
+    text = (re.sub(r"(overleaf_session2=)[^;\s]+", lambda m: m.group(1) + value, old)
+            if "overleaf_session2=" in old else value + "\n")
+    tmp = path.with_name(path.name + ".tmp")
+    tmp.touch(mode=0o600)
+    tmp.chmod(0o600)
+    tmp.write_text(text)
+    tmp.replace(path)
+
+
 class Overleaf:
     def __init__(self) -> None:
         import requests
 
         from overleaf_sync import read_cookie_file
 
-        cookie = os.environ.get("OVERLEAF_COOKIE") or read_cookie_file()
+        from_file = False
+        cookie = os.environ.get("OVERLEAF_COOKIE")
+        if not cookie:
+            cookie = read_cookie_file()
+            from_file = bool(cookie)
         if not cookie:
             from overleaf_sync import load_overleaf_cookie  # Firefox; exits if none
             try:
@@ -142,13 +171,22 @@ class Overleaf:
         self.http.cookies.set("overleaf_session2", cookie, domain="www.overleaf.com")
         self.http.headers.update({"Origin": WEB, "Referer": WEB + "/project",
                                   "Accept": "application/json"})
-        r = self.http.get(WEB + "/project", allow_redirects=False, timeout=30)
+        try:
+            # also extends the session: Overleaf's cookie is rolling (5 days from the last request)
+            r = self.http.get(WEB + "/project", allow_redirects=False, timeout=30)
+        except requests.RequestException as e:
+            raise Fail(f"cannot reach Overleaf: {e}") from None
         m = re.search(r'name="ol-csrfToken"[^>]+content="([^"]*)"', r.text)
         if r.status_code != 200 or not m:
             raise Fail("Overleaf session cookie expired or invalid (GET /project → "
                        f"{r.status_code}); refresh overleaf_session2 in "
                        "~/.config/overleaf/cookie", EXIT_AUTH)
         self.http.headers["X-Csrf-Token"] = html.unescape(m.group(1))
+        self.cookie_saved = False
+        fresh = r.cookies.get("overleaf_session2")
+        if from_file and fresh and fresh != cookie:
+            save_cookie(fresh)
+            self.cookie_saved = True
 
     def _post(self, path: str, **kw) -> dict:
         r = self.http.post(WEB + path, timeout=60, **kw)
@@ -295,6 +333,16 @@ def cmd_push(a: argparse.Namespace) -> tuple[dict, bool]:
     return out, out["pushed"]
 
 
+def cmd_keepalive(a: argparse.Namespace) -> tuple[dict, bool]:
+    from overleaf_sync import read_cookie_file
+
+    if not read_cookie_file():
+        raise Fail(f"no cookie file {cookie_path()}", EXIT_AUTH)
+    os.environ.pop("OVERLEAF_COOKIE", None)  # keep alive the file's session, not another
+    api = Overleaf()
+    return {"cookie_file": str(cookie_path()), "rotated": True}, api.cookie_saved
+
+
 def cmd_info(a: argparse.Namespace) -> tuple[dict, bool]:
     return info(repo_root(a.repo), a.remote), True
 
@@ -304,11 +352,13 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     for name, fn, hlp in [("create", cmd_create, "new Overleaf project as backup remote, then push"),
                           ("push", cmd_push, "back up every local branch to the Overleaf remote"),
-                          ("info", cmd_info, "print the Overleaf remote's ids and URLs")]:
+                          ("info", cmd_info, "print the Overleaf remote's ids and URLs"),
+                          ("keepalive", cmd_keepalive, "extend the cookie file's Overleaf session")]:
         p = sub.add_parser(name, help=hlp)
         p.set_defaults(fn=fn)
-        p.add_argument("repo", nargs="?", default=".", help="repository (default: .)")
-        p.add_argument("--remote", default="overleaf", help="git remote name (default: overleaf)")
+        if name != "keepalive":
+            p.add_argument("repo", nargs="?", default=".", help="repository (default: .)")
+            p.add_argument("--remote", default="overleaf", help="git remote name (default: overleaf)")
         p.add_argument("--json", action="store_true", help="JSON output")
         if name == "create":
             p.add_argument("--name", help="Overleaf project name (default: repository folder name)")
