@@ -15,7 +15,8 @@ This project uses the Overleaf real-time collaboration protocol and speaks it di
 Early MVP. The core sync loop is fully working:
 
 - reads the current document state from Overleaf
-- creates missing remote folders and documents for local text files, including nested `\input` files
+- creates missing remote folders and documents for local text files, including nested `\input` files,
+  at startup and for files created while it runs (scanned every 2 s)
 - applies agent edits via `applyOtUpdate` (insert / delete ops)
 - polls for remote changes and merges them locally
 - triggers LaTeX compile on demand
@@ -24,7 +25,15 @@ Startup is non-destructive: an existing local file that differs from Overleaf
 is kept intact, and its diff is pushed after connecting. Reconnects instead
 use the saved pre-disconnect state for a three-way merge.
 
-Not yet covered: live discovery of documents created after startup, binary asset
+A local text file created while the sync runs is created on Overleaf once two
+scans in a row find it, so an editor's short-lived temporary file never gets there.
+Editor backups and swap files (`x~`, `#x#`, `.x.swp`), LaTeX build outputs, `.git`
+and git-ignored files are skipped. A failed creation is retried after 60 s; Overleaf
+answers `400 file already exists` when a coauthor created the same path meanwhile,
+and the doc is then joined at the next reconnect or restart.
+`python3 probe_new_files.py` checks all of this live on a throwaway project.
+
+Not yet covered: documents created on Overleaf after startup, binary asset
 updates, renaming, moving, or deleting files.
 
 ## Usage

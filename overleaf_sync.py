@@ -861,6 +861,8 @@ class OverleafSync:
     """
 
     POLL_INTERVAL = 0.5  # seconds between local file checks
+    DISCOVERY_INTERVAL = 2.0  # seconds between scans for new local documents
+    CREATE_RETRY_SECS = 60.0  # wait before retrying a failed document creation
 
     def _accept_path(self, pathname: str) -> bool:
         return not self.tex_only or Path(pathname).suffix == ".tex"
@@ -884,6 +886,15 @@ class OverleafSync:
         self._public_id: str = ""
         # Set by the watch thread on an unrecoverable condition; run() exits 1.
         self._fatal: str | None = None
+        # Held while the Overleaf project tree is read or changed: (re)connect
+        # and new-document discovery both create docs and must not interleave.
+        self._tree_lock = threading.Lock()
+        self._folders: dict[str, str] = {}        # folder pathname → folder id
+        self._remote_paths: set[str] = set()      # every doc pathname on Overleaf
+        self._seen_new: set[str] = set()          # new local paths seen by the last scan
+        self._retry_at: dict[str, float] = {}     # pathname → when to retry its creation
+        self._warned: set[str] = set()            # paths already reported as unsyncable
+        self._next_discovery = 0.0
 
     # -- incoming from Overleaf -----------------------------------------------
 
@@ -1002,6 +1013,9 @@ class OverleafSync:
                 _time.sleep(SETTLE_SECS - age)
                 continue
             try:
+                if _time.monotonic() >= self._next_discovery:
+                    self._next_discovery = _time.monotonic() + self.DISCOVERY_INTERVAL
+                    self._discover_new_docs()
                 for doc_id, old, new in self._collect_local_changes():
                     self._push_change(doc_id, old, new)
             except Exception as e:
@@ -1117,45 +1131,130 @@ class OverleafSync:
             out_path.write_text(merge3(base, local, server_content), encoding="utf-8")
         print(f"  [sync] re-synced to server v{new_v}, local edits kept", flush=True)
 
-    def _local_text_paths(self) -> list[Path]:
-        """Local UTF-8 documents; binary assets have a separate upload API."""
-        paths = []
-        for path in self.output_dir.rglob("*"):
-            if not self._accept_path(path.name) or not path.is_file():
-                continue
-            try:
-                path.read_text(encoding="utf-8")
-            except UnicodeDecodeError:
-                continue
-            paths.append(path)
-        rel = {p.relative_to(self.output_dir).as_posix(): p for p in paths}
+    @staticmethod
+    def _is_editor_scratch(name: str) -> bool:
+        """Editor backups, autosaves, locks and swap files: never documents."""
+        return (
+            name.endswith("~")
+            or (name.startswith("#") and name.endswith("#"))
+            or name.startswith(".#")
+            or Path(name).suffix in {".swp", ".swo", ".swx"}
+        )
+
+    def _local_text_paths(self, skip: set[str] = frozenset()) -> list[Path]:
+        """
+        Local UTF-8 documents, except the pathnames in `skip`, `.git`, editor
+        scratch files, build outputs and git-ignored files.  Binary assets
+        have a separate upload API.
+        """
+        rel: dict[str, Path] = {}
+        for dirpath, dirnames, filenames in os.walk(self.output_dir):
+            dirnames[:] = [d for d in dirnames if d != ".git"]
+            for name in filenames:
+                path = Path(dirpath) / name
+                pathname = path.relative_to(self.output_dir).as_posix()
+                if (pathname in skip or self._is_editor_scratch(name)
+                        or not self._accept_path(name) or not path.is_file()):
+                    continue
+                try:
+                    path.read_text(encoding="utf-8")
+                except (UnicodeDecodeError, OSError):
+                    continue
+                rel[pathname] = path
         excluded = excluded_paths(self.output_dir, list(rel))
         return [p for r, p in rel.items() if r not in excluded]
 
-    def _ensure_remote_docs(self, ws, project_data: dict) -> dict[str, str]:
-        """Create missing local text files in Overleaf before joining docs."""
-        folders = collect_folders_from_project(project_data)
+    def _pathname(self, path: Path) -> str:
+        """The Overleaf pathname of a local file, following symlinks."""
+        try:
+            return path.resolve().relative_to(self.output_dir.resolve()).as_posix()
+        except ValueError:
+            raise ValueError(f"local file is outside the output directory: {path}") from None
+
+    def _warn_once(self, key: str, message: str) -> None:
+        if key not in self._warned:
+            self._warned.add(key)
+            print(f"  {_ts()} [sync] {message}", flush=True)
+
+    def _create_remote_doc(self, ws, pathname: str) -> str:
+        """Create pathname's missing folders and its empty doc on Overleaf; return the doc id."""
+        parts = pathname.split("/")
+        for depth in range(1, len(parts)):
+            folder_path = "/".join(parts[:depth])
+            if folder_path not in self._folders:
+                parent = self._folders["/".join(parts[:depth - 1])]
+                self._folders[folder_path] = ws.create_folder(parent, parts[depth - 1])["_id"]
+        doc = ws.create_doc(self._folders["/".join(parts[:-1])], parts[-1])
+        self._remote_paths.add(pathname)
+        print(f"  {_ts()} created overleaf doc  {pathname}", flush=True)
+        return doc["_id"]
+
+    def _ensure_remote_docs(self, ws, project_data: dict, strict: bool) -> dict[str, str]:
+        """
+        Create missing local text files in Overleaf before joining docs and
+        return {doc_id: pathname} for the whole project.  With `strict`
+        (startup), a file that cannot be created stops the sync; otherwise
+        (reconnect) it is reported and left out.
+        """
+        self._folders = collect_folders_from_project(project_data)
         docs = collect_docs_from_project(project_data)
-        remote_paths = set(docs.values())
+        self._remote_paths = set(docs.values())
         for path in sorted(self._local_text_paths()):
             try:
-                pathname = path.resolve().relative_to(self.output_dir.resolve()).as_posix()
-            except ValueError:
-                raise ValueError(f"local file is outside the output directory: {path}") from None
-            if pathname in remote_paths:
-                continue
-            parent_path = path.parent.relative_to(self.output_dir).as_posix()
-            parent_path = "" if parent_path == "." else parent_path
-            parts = parent_path.split("/") if parent_path else []
-            for depth in range(len(parts) + 1):
-                folder_path = "/".join(parts[:depth])
-                if folder_path not in folders:
-                    folder = ws.create_folder(folders["/".join(parts[:depth - 1])], parts[depth - 1])
-                    folders[folder_path] = folder["_id"]
-            doc = ws.create_doc(folders[parent_path], path.name)
-            docs[doc["_id"]] = pathname
-            print(f"  {_ts()} created overleaf doc  {pathname}", flush=True)
+                pathname = self._pathname(path)
+                if pathname not in self._remote_paths:
+                    docs[self._create_remote_doc(ws, pathname)] = pathname
+            except Exception as e:
+                if strict:
+                    raise
+                self._warn_once(str(path), f"{path} is not synced: {e}")
         return docs
+
+    def _discover_new_docs(self) -> list[str]:
+        """
+        Create on Overleaf, join and start syncing the local text files that
+        appeared since connecting; return their pathnames.  A file is created
+        only once a second scan still finds it, so an editor's short-lived
+        temporary file never reaches Overleaf.  The doc starts empty: the
+        poll loop then pushes the file's content like any local edit.
+        """
+        created: list[str] = []
+        with self._tree_lock:
+            ws = self._ws
+            if ws is None or not self._ws_ready.is_set():
+                return created
+            with self._lock:
+                known = self._remote_paths | {s["path"] for s in self._docs.values()}
+            now = _time.monotonic()
+            seen: set[str] = set()
+            for path in sorted(self._local_text_paths(skip=known)):
+                try:
+                    pathname = self._pathname(path)
+                except ValueError as e:
+                    self._warn_once(str(path), f"{e}: not synced")
+                    continue
+                if pathname in known:
+                    continue
+                seen.add(pathname)
+                if pathname not in self._seen_new or self._retry_at.get(pathname, 0.0) > now:
+                    continue
+                try:
+                    doc_id = self._create_remote_doc(ws, pathname)
+                except Exception as e:
+                    self._retry_at[pathname] = now + self.CREATE_RETRY_SECS
+                    print(f"  {_ts()} [sync] could not create {pathname} on Overleaf ({e}), "
+                          f"retrying in {self.CREATE_RETRY_SECS:.0f}s", flush=True)
+                    continue
+                self._retry_at.pop(pathname, None)
+                known.add(pathname)
+                lines, version = ws.join_doc(doc_id)
+                if not ws.is_connected():
+                    break  # the reconnect joins it from the refreshed project tree
+                with self._lock:
+                    self._docs[doc_id] = {"content": "\n".join(lines), "version": version, "path": pathname}
+                created.append(pathname)
+            self._seen_new = seen
+        return created
 
     def _disconnect_ws(self):
         self._ws_ready.clear()
@@ -1174,6 +1273,10 @@ class OverleafSync:
             pass
 
     def _connect_and_sync_state(self, initial: bool):
+        with self._tree_lock:
+            self._connect_and_sync_state_locked(initial)
+
+    def _connect_and_sync_state_locked(self, initial: bool):
         sys.path.insert(0, str(Path(__file__).parent))
         from overleaf_cli import OverleafSession
 
@@ -1191,7 +1294,7 @@ class OverleafSync:
             raise RuntimeError("no documents found in project")
 
         self.output_dir.mkdir(parents=True, exist_ok=True)
-        docs = self._ensure_remote_docs(ws, project_data)
+        docs = self._ensure_remote_docs(ws, project_data, strict=initial)
         excluded = excluded_paths(self.output_dir, list(docs.values()))
 
         for doc_id, pathname in sorted(docs.items(), key=lambda x: x[1]):
