@@ -39,6 +39,10 @@ Use `python3 overleaf_sync.py <project_id> --tex-only` to sync only `.tex`
 files in both directions, including nested folders. Other files are left alone.
 The option also works with `--listen`; without it, all text documents are synced.
 
+`./sync_forever.sh <project_id>` keeps one sync running: it restarts
+`overleaf_sync.py` 30 s after any exit and appends its output to `<project_id>.log`.
+Run it detached, e.g. `systemd-run --user --unit=overleaf-sync-<project_id> ./sync_forever.sh <project_id>`.
+
 Get `overleaf_session2` from your browser cookies while logged in to overleaf.com
 and pass it as `--cookie`, `$OVERLEAF_COOKIE`, or put it in `~/.config/overleaf/cookie`
 (Firefox's cookie jar is read last). Get `project_id` from the URL (`/project/<id>`).
