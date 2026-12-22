@@ -75,6 +75,15 @@ Get `overleaf_session2` from your browser cookies while logged in to overleaf.co
 and pass it as `--cookie`, `$OVERLEAF_COOKIE`, or put it in `~/.config/overleaf/cookie`
 (Firefox's cookie jar is read last). Get `project_id` from the URL (`/project/<id>`).
 
+### Keeping a sync host up to date
+
+`self_update.sh`, run daily by a scheduler in a checkout of this repository, brings it to
+`origin/main`: **pushing to `main` deploys**. The new version is tested in a temporary worktree
+(with the checkout's `.venv`, which needs `pytest`) before anything changes, then the
+`overleaf-sync@<project_id>` user units are restarted and checked. Local changes are never
+overwritten. The operator is told, once per version, when an update is refused or a sync does
+not come back.
+
 ## Overleaf as a private backup remote
 
 `overleaf_remote.py` gives any git repository a private remote on Overleaf, for agents
