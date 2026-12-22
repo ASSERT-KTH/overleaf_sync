@@ -7,3 +7,7 @@ __pycache__/
 *.har
 # Output of probe_new_files.py
 /probe-*
+# A host running the syncs: session cookie, virtualenv, sync logs
+/.cookie*
+/.venv/
+*.log
