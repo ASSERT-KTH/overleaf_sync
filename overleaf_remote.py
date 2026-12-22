@@ -31,8 +31,8 @@ USAGE
   set-cookie  checks the overleaf_session2 value read on stdin and, if
           Overleaf accepts it, writes it to the cookie file. Give each host
           a session of its own: a copy of the browser's cookie dies when
-          that browser logs out. Log in in a private window, copy the
-          cookie, then close the window without logging out.
+          that browser logs out. overleaf_login.py does it all but the
+          login itself.
 
   A plain `git push overleaf` is refused by Overleaf (it always seeds a
   project with its own root commit and forbids force pushes): use `push`.

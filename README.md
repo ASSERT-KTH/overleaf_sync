@@ -95,8 +95,8 @@ overleaf_remote.py set-cookie                            # check the cookie on s
   password login is behind reCAPTCHA. `overleaf_keepalive.sh` runs `keepalive` and tells
   the operator once per dead cookie (by email, else by any channel the host has).
 - 👯 Give each host its own session. A cookie copied from a browser *is* that browser's session:
-  logging out there kills it everywhere, however often `keepalive` ran. Log in in a private
-  window, pipe its `overleaf_session2` to `set-cookie`, close the window without logging out.
+  logging out there kills it everywhere, however often `keepalive` ran. `./overleaf_login.py --host HOST`
+  opens a throwaway Firefox, waits for you to log in, and stores that session on HOST.
 
 - 🌱 Overleaf seeds every new project with its own root commit, accepts only the
   branch `main` and refuses force pushes, so a plain `git push overleaf` fails.
