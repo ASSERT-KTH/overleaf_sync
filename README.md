@@ -68,6 +68,7 @@ The option also works with `--listen`; without it, all text documents are synced
 
 `./sync_forever.sh <project_id>` keeps one sync running: it restarts
 `overleaf_sync.py` 30 s after any exit and appends its output to `<project_id>.log`.
+When the Overleaf session is dead (exit 4) it makes no request until the cookie file changes, then resumes.
 Run it detached, e.g. `systemd-run --user --unit=overleaf-sync-<project_id> ./sync_forever.sh <project_id>`.
 
 Get `overleaf_session2` from your browser cookies while logged in to overleaf.com
@@ -84,13 +85,18 @@ overleaf_remote.py create [REPO] [--name NAME] [--json]  # new project + remote 
 overleaf_remote.py push [REPO]                           # back up again; silent when nothing changed
 overleaf_remote.py info [REPO] --json                    # project id, web URL, git URL
 overleaf_remote.py keepalive                             # extend the cookie file's session
+overleaf_remote.py set-cookie                            # check the cookie on stdin, store it
 ```
 
 - 🍪 Overleaf's session cookie is rolling: each request moves its expiry 5 days
   ahead, same value. `keepalive`, run from a scheduler more often than that, keeps the
   session in `~/.config/overleaf/cookie` alive without a browser, saving the cookie if
-  Overleaf rotates it. Once expired (exit 4) only a fresh browser login helps:
-  password login is behind reCAPTCHA.
+  Overleaf rotates it. Once expired or ended (exit 4) only a fresh browser login helps:
+  password login is behind reCAPTCHA. `overleaf_keepalive.sh` runs `keepalive` and tells
+  the operator once per dead cookie (by email, else by any channel the host has).
+- 👯 Give each host its own session. A cookie copied from a browser *is* that browser's session:
+  logging out there kills it everywhere, however often `keepalive` ran. Log in in a private
+  window, pipe its `overleaf_session2` to `set-cookie`, close the window without logging out.
 
 - 🌱 Overleaf seeds every new project with its own root commit, accepts only the
   branch `main` and refuses force pushes, so a plain `git push overleaf` fails.
@@ -113,6 +119,13 @@ While a coauthor types, their ops are merged into the local file, never written 
 - 📤 A local change is sent as one `applyOtUpdate`; it is acknowledged by its stripped `{v, doc}` echo, not by the callback (which only means "queued"). One in flight per doc.
 - 🔁 If the push is rejected or never echoed: re-join the doc and 3-way merge the local file onto the server content.
 - 🤝 An identical edit on both sides (e.g. the folder was also updated by `git pull`) is applied once.
+
+## Reconnecting
+
+- ⏳ The wait doubles from 2 s to 5 min, or follows the server's `Retry-After`; a connection
+  that lasted 60 s resets it.
+- 🔑 A dead session is told from a lost project access by asking for the project list. The
+  cookie is then read again; if it has not changed, the sync stops with exit code 4.
 
 ## Reconnect invariants (data-loss prevention)
 

@@ -9,6 +9,7 @@ USAGE
   overleaf_remote.py push   [REPO] [--remote overleaf] [--json]
   overleaf_remote.py info   [REPO] [--remote overleaf] [--json]
   overleaf_remote.py keepalive [--json]
+  overleaf_remote.py set-cookie [--json]        (the cookie on stdin)
 
   create  makes a new private Overleaf project (named after the repository
           folder unless --name), adds it as git remote `overleaf`
@@ -25,6 +26,13 @@ USAGE
           Overleaf then keeps 5 more days, and saves the cookie if Overleaf
           rotated it. Run it from a scheduler more often than every 5 days;
           silent unless the cookie was rotated; exit 4 once it has expired.
+          It cannot revive a session that was ended (logout, "clear
+          sessions", password change): use overleaf_keepalive.sh to be told.
+  set-cookie  checks the overleaf_session2 value read on stdin and, if
+          Overleaf accepts it, writes it to the cookie file. Give each host
+          a session of its own: a copy of the browser's cookie dies when
+          that browser logs out. Log in in a private window, copy the
+          cookie, then close the window without logging out.
 
   A plain `git push overleaf` is refused by Overleaf (it always seeds a
   project with its own root commit and forbids force pushes): use `push`.
@@ -343,6 +351,25 @@ def cmd_keepalive(a: argparse.Namespace) -> tuple[dict, bool]:
     return {"cookie_file": str(cookie_path()), "rotated": True}, api.cookie_saved
 
 
+def cmd_set_cookie(a: argparse.Namespace) -> tuple[dict, bool]:
+    if sys.stdin.isatty():
+        import getpass
+        text = getpass.getpass("overleaf_session2: ")
+    else:
+        text = sys.stdin.read()
+    value = re.sub(r"^overleaf_session2=", "", text.strip()).split(";")[0].strip()
+    if not value or re.search(r"\s", value):
+        raise Fail("expected the value of the overleaf_session2 cookie on stdin", EXIT_USAGE)
+    os.environ["OVERLEAF_COOKIE"] = value
+    try:
+        Overleaf()  # exits 4 if refused: the current cookie file is then left alone
+    finally:
+        del os.environ["OVERLEAF_COOKIE"]
+    cookie_path().parent.mkdir(parents=True, exist_ok=True)
+    save_cookie(value)
+    return {"cookie_file": str(cookie_path())}, True
+
+
 def cmd_info(a: argparse.Namespace) -> tuple[dict, bool]:
     return info(repo_root(a.repo), a.remote), True
 
@@ -353,10 +380,11 @@ def main(argv: list[str] | None = None) -> int:
     for name, fn, hlp in [("create", cmd_create, "new Overleaf project as backup remote, then push"),
                           ("push", cmd_push, "back up every local branch to the Overleaf remote"),
                           ("info", cmd_info, "print the Overleaf remote's ids and URLs"),
-                          ("keepalive", cmd_keepalive, "extend the cookie file's Overleaf session")]:
+                          ("keepalive", cmd_keepalive, "extend the cookie file's Overleaf session"),
+                          ("set-cookie", cmd_set_cookie, "check the cookie on stdin and store it")]:
         p = sub.add_parser(name, help=hlp)
         p.set_defaults(fn=fn)
-        if name != "keepalive":
+        if name not in ("keepalive", "set-cookie"):
             p.add_argument("repo", nargs="?", default=".", help="repository (default: .)")
             p.add_argument("--remote", default="overleaf", help="git remote name (default: overleaf)")
         p.add_argument("--json", action="store_true", help="JSON output")

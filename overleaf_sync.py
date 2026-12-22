@@ -53,6 +53,11 @@ AUTH
     ~/.config/overleaf/cookie, Firefox cookies.sqlite (default profile,
     or --firefox-profile / --cookie-db)
 
+EXIT CODES
+----------
+  0 stopped by Ctrl-C, 1 error, 2 usage, 4 the Overleaf session is expired or
+  was ended (log in again; retrying cannot help).
+
 Dependencies: pip install requests websocket-client
 """
 
@@ -74,6 +79,7 @@ import tempfile
 import textwrap
 import threading
 import zlib
+from collections.abc import Callable
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlparse
@@ -163,6 +169,24 @@ def _default_firefox_profile_dir() -> Path | None:
 
     dbs = sorted(root.glob("*/cookies.sqlite"), key=lambda p: p.stat().st_mtime, reverse=True)
     return dbs[0].parent if dbs else None
+
+
+EXIT_AUTH = 4  # same code as overleaf_remote.py
+
+
+class SessionExpired(Exception):
+    """Overleaf no longer accepts the session cookie: only a new login helps."""
+
+
+def session_is_dead(http) -> bool:
+    """
+    Whether Overleaf refuses the session of `http` (a requests session).  A
+    project page answers 403 both to a dead session and to a user without
+    access; the project list redirects to the login page only in the first case.
+    """
+    r = http.get("https://www.overleaf.com/project", allow_redirects=False, timeout=30)
+    return r.status_code == 401 or (
+        r.status_code in (301, 302, 303) and "/login" in r.headers.get("Location", ""))
 
 
 COOKIE_FILE = Path.home() / ".config" / "overleaf" / "cookie"
@@ -836,7 +860,7 @@ import time as _time
 
 
 def _ts() -> str:
-    return datetime.datetime.now().strftime("%H:%M:%S")
+    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
 def _ops_summary(ops: list[dict]) -> str:
@@ -968,13 +992,17 @@ class OverleafSync:
     POLL_INTERVAL = 0.5  # seconds between local file checks
     DISCOVERY_INTERVAL = 2.0  # seconds between scans for new local documents
     CREATE_RETRY_SECS = 60.0  # wait before retrying a failed document creation
+    RETRY_MIN_SECS = 2.0      # first wait before a reconnect, doubled each time...
+    RETRY_MAX_SECS = 300.0    # ...up to this
+    STABLE_SECS = 60.0        # a connection that lasted this long resets the wait
 
     def _accept_path(self, pathname: str) -> bool:
         return not self.tex_only or Path(pathname).suffix == ".tex"
 
     def __init__(self, project_id: str, session_cookie: str, output_dir: str, tex_only: bool = False,
-                 create_missing: bool = False):
+                 create_missing: bool = False, reload_cookie: Callable[[], str] | None = None):
         self.tex_only = tex_only
+        self._reload_cookie = reload_cookie  # reads the cookie again once the session is dead
         self.create_missing = create_missing
         self.project_id = project_id
         self.session_cookie = session_cookie
@@ -1433,7 +1461,14 @@ class OverleafSync:
         from overleaf_cli import OverleafSession
 
         session = OverleafSession(self.session_cookie)
-        session.get_project_bootstrap(self.project_id)
+        try:
+            session.get_project_bootstrap(self.project_id)
+        except Exception as e:
+            if getattr(getattr(e, "response", None), "status_code", None) not in (401, 403):
+                raise
+            if not session_is_dead(session.session):
+                raise  # e.g. no longer a member of the project
+            raise SessionExpired("the Overleaf session is expired or was ended") from e
 
         ws = TrackingSocketIOClient(session, self.project_id)
         ws.on("otUpdateApplied", self._on_ot_update)
@@ -1512,10 +1547,55 @@ class OverleafSync:
 
     # -- startup --------------------------------------------------------------
 
+    def _connect_with_fresh_cookie(self, initial: bool) -> None:
+        """Connect; if the session is dead, once more with the cookie read again, if it changed."""
+        try:
+            self._connect_and_sync_state(initial)
+        except SessionExpired:
+            try:
+                cookie = self._reload_cookie() if self._reload_cookie else self.session_cookie
+            except SystemExit:  # load_overleaf_cookie found none
+                cookie = self.session_cookie
+            if cookie == self.session_cookie:
+                raise
+            print(f"  {_ts()} [sync] session ended, using the new cookie", flush=True)
+            self.session_cookie = cookie
+            self._connect_and_sync_state(initial)
+
+    def _retry_wait(self, error: Exception | None, backoff: float) -> float:
+        """Seconds before the next attempt: `backoff`, or longer if the server says so."""
+        headers = getattr(getattr(error, "response", None), "headers", None) or {}
+        try:
+            return max(backoff, min(float(headers.get("Retry-After", 0)), 3600.0))
+        except ValueError:  # an HTTP date
+            return backoff
+
+    def _reconnect(self, backoff: float) -> float:
+        """Reconnect, waiting longer after each failure; return the wait to start from next time."""
+        print(f"  {_ts()} [sync] disconnected, reconnecting in {backoff:.0f}s...", flush=True)
+        wait = backoff
+        while self._running:
+            _time.sleep(wait)
+            backoff = min(backoff * 2, self.RETRY_MAX_SECS)
+            self._disconnect_ws()
+            try:
+                self._connect_with_fresh_cookie(initial=False)
+                print(f"  {_ts()} [sync] reconnected", flush=True)
+                break
+            except SessionExpired:
+                raise
+            except Exception as e:
+                wait = self._retry_wait(e, backoff)
+                print(f"  {_ts()} [sync] reconnect failed: {e} — retrying in {wait:.0f}s", flush=True)
+        return backoff
+
     def run(self):
         self._running = True
         try:
-            self._connect_and_sync_state(initial=True)
+            self._connect_with_fresh_cookie(initial=True)
+        except SessionExpired as e:
+            print(f"Error: {e}; log in to overleaf.com again and renew the cookie", file=sys.stderr, flush=True)
+            sys.exit(EXIT_AUTH)
         except Exception as e:
             print(f"Error: initial sync failed: {e}")
             sys.exit(1)
@@ -1524,32 +1604,29 @@ class OverleafSync:
         self._watch_thread = threading.Thread(target=self._watch_files, daemon=True)
         self._watch_thread.start()
 
+        expired: SessionExpired | None = None
         try:
-            backoff = 2.0
+            backoff = self.RETRY_MIN_SECS
             while self._running:
                 _time.sleep(1)
                 ws = self._ws
                 if ws is not None and ws.is_connected():
-                    backoff = 2.0  # reset on stable connection
+                    if _time.monotonic() - self._ws_ready_at >= self.STABLE_SECS:
+                        backoff = self.RETRY_MIN_SECS
                     continue
-                print(f"  {_ts()} [sync] disconnected, reconnecting in {backoff:.0f}s...", flush=True)
-                _time.sleep(backoff)
-                backoff = min(backoff * 2, 30.0)
-                self._disconnect_ws()
-                while self._running:
-                    try:
-                        self._connect_and_sync_state(initial=False)
-                        print(f"  {_ts()} [sync] reconnected", flush=True)
-                        break
-                    except Exception as e:
-                        print(f"  {_ts()} [sync] reconnect failed: {e} — retrying in 2s", flush=True)
-                        _time.sleep(2)
+                backoff = self._reconnect(backoff)
+        except SessionExpired as e:
+            expired = e
         except KeyboardInterrupt:
             print("\nStopping...")
         finally:
             self._running = False
             self._disconnect_ws()
             print("Done.")
+        if expired:
+            print(f"\nError: {expired}; local edits are kept and pushed at the next start.\n"
+                  f"Log in to overleaf.com again and renew the cookie.", file=sys.stderr, flush=True)
+            sys.exit(EXIT_AUTH)
         if self._fatal:
             print(f"\nError: {self._fatal}", file=sys.stderr, flush=True)
             sys.exit(1)
@@ -1618,11 +1695,14 @@ def main():
     if args.output_dir is None:
         args.output_dir = os.path.join(os.getcwd(), args.project_id)
 
-    session_cookie = load_overleaf_cookie(
-        explicit_cookie=args.cookie,
-        firefox_profile=args.firefox_profile,
-        cookie_db=args.cookie_db,
-    )
+    def load_cookie() -> str:
+        return load_overleaf_cookie(
+            explicit_cookie=args.cookie,
+            firefox_profile=args.firefox_profile,
+            cookie_db=args.cookie_db,
+        )
+
+    session_cookie = load_cookie()
 
     if args.listen:
         OverleafListener(
@@ -1638,6 +1718,7 @@ def main():
             output_dir=args.output_dir,
             tex_only=args.tex_only,
             create_missing=args.create_missing,
+            reload_cookie=load_cookie,
         ).run()
 
 
