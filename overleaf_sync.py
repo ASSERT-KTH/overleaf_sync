@@ -21,8 +21,8 @@ MODES
 -----
   Sync (default), Overleaf ↔ local:
     - joins every doc of the project and writes it to the output folder
-    - creates Overleaf folders/documents for local text files that do not yet
-      exist remotely (including nested \\input and bibliography files)
+    - creates Overleaf folders/documents for new local text files (including
+      nested \\input and bibliography files)
     - never syncs anything under .git, LaTeX build outputs (.aux, .log,
       .out, ...) or paths ignored by git (.gitignore, global excludes)
     - remote ops (otUpdateApplied) are applied in memory and merged into
@@ -33,8 +33,15 @@ MODES
       applyOtUpdate, so unchanged text is never deleted and re-inserted
     - on a rejected op or a reconnect, the doc is re-joined and the local
       file 3-way merged onto the server content
-    - at process startup, an existing local file is never overwritten by a
-      differing server version; its local diff is pushed after connection
+    - the last synced content of each doc is kept in .overleaf-sync/ inside
+      the output folder, so a restart merges like a reconnect: a stale file
+      is updated, offline edits are merged and pushed
+    - without that record (first sync of the folder), Overleaf wins: a local
+      file that differs is saved under .overleaf-sync/saved/ and replaced,
+      and local files missing on Overleaf are reported, not created
+    - a doc deleted or renamed on Overleaf is not created again from the
+      local file, which is kept but no longer synced
+    - --create-missing creates all local files that are missing on Overleaf
     - stops if the output folder is moved or replaced
 
   Listen (--listen): Overleaf → local only, no pushes.
@@ -53,6 +60,9 @@ import argparse
 import configparser
 import datetime
 import difflib
+import gzip
+import hashlib
+import json
 import os
 import re
 import shutil
@@ -63,6 +73,7 @@ import sys
 import tempfile
 import textwrap
 import threading
+import zlib
 from contextlib import contextmanager
 from pathlib import Path
 from urllib.parse import urlparse
@@ -532,9 +543,11 @@ def transform_x(left: list[dict], right: list[dict]) -> tuple[list[dict], list[d
 
 
 def merge3(base: str, mine: str, theirs: str) -> str:
-    """3-way merge: apply both base→mine and base→theirs edits."""
+    """3-way merge: apply both base→mine and base→theirs edits, an edit made by both once."""
     mine_ops = compute_ot_ops(base, mine)
-    theirs_ops = compute_ot_ops(base, theirs)
+    # Ops are in descending order, so every position refers to `base`: equal
+    # ops are the same edit, and dropping one leaves the others valid.
+    theirs_ops = [op for op in compute_ot_ops(base, theirs) if op not in mine_ops]
     _, theirs_t = transform_x(mine_ops, theirs_ops)
     return apply_sharejs_ops(mine, theirs_t)
 
@@ -643,6 +656,8 @@ class TrackingSocketIOClient:
 # Local exclusion: never sync git internals, build outputs or ignored files
 # ---------------------------------------------------------------------------
 
+STATE_DIR = ".overleaf-sync"  # our own records, inside the output folder
+
 LATEX_BUILD_SUFFIXES = {
     ".aux", ".log", ".out", ".toc", ".lof", ".lot", ".bbl", ".blg", ".fls",
     ".fdb_latexmk", ".synctex", ".nav", ".snm", ".vrb", ".xdv", ".dvi",
@@ -653,12 +668,12 @@ LATEX_BUILD_SUFFIXES = {
 def excluded_paths(root: Path, pathnames: list[str]) -> set[str]:
     """
     The subset of `pathnames` (posix, relative to `root`) that must never be
-    synced: anything with a `.git` component, LaTeX build outputs, and paths
-    git ignores (when `root` is inside a git work tree).
+    synced: anything with a `.git` or `.overleaf-sync` component, LaTeX build
+    outputs, and paths git ignores (when `root` is inside a git work tree).
     """
     excluded = {
         p for p in pathnames
-        if ".git" in p.split("/")
+        if not {".git", STATE_DIR}.isdisjoint(p.split("/"))
         or any(p.endswith(s) for s in LATEX_BUILD_SUFFIXES)
         or p.endswith(".synctex.gz")
     }
@@ -686,6 +701,93 @@ def excluded_paths(root: Path, pathnames: list[str]) -> set[str]:
     if res.returncode == 0:
         excluded.update(p for p in res.stdout.split("\0") if p)
     return excluded
+
+
+# ---------------------------------------------------------------------------
+# Last synced content, kept across restarts
+# ---------------------------------------------------------------------------
+
+class BaseStore:
+    """
+    The last content of each doc that both Overleaf and the local file had,
+    i.e. the base of the 3-way merge done at the next start.
+
+    It lives inside the synced folder so that it always describes the files
+    next to it: a folder restored from a backup or copied from elsewhere comes
+    with its own, equally old, base.  Records are gzipped: a version of this
+    tool that does not know the folder skips them as binary files.
+
+    A path recorded with content None was held back: it exists locally, not on
+    Overleaf, and was never synced.
+    """
+
+    def __init__(self, output_dir: Path, project_id: str):
+        self._root = output_dir / STATE_DIR
+        self._dir = self._root / project_id
+        self._marker = self._dir / "initialized"
+        self._bases: dict[str, str | None] = {}
+        for f in self._dir.glob("*.gz"):
+            try:
+                record = json.loads(gzip.decompress(f.read_bytes()))
+                self._bases[record["path"]] = record["content"]
+            except (OSError, EOFError, ValueError, KeyError, zlib.error) as e:
+                print(f"  [sync] ignoring unreadable {f}: {e}", flush=True)
+        # Whether a sync of this folder with this project ever got started.
+        self.initialized = self._marker.exists()
+
+    def _file(self, pathname: str) -> Path:
+        return self._dir / (hashlib.sha1(pathname.encode()).hexdigest() + ".gz")
+
+    def _mkdir(self) -> None:
+        self._dir.mkdir(parents=True, exist_ok=True)
+        ignore = self._root / ".gitignore"
+        if not ignore.exists():
+            ignore.write_text("*\n", encoding="utf-8")
+
+    def __contains__(self, pathname: str) -> bool:
+        return pathname in self._bases
+
+    def paths(self) -> set[str]:
+        return set(self._bases)
+
+    def get(self, pathname: str) -> str | None:
+        return self._bases.get(pathname)
+
+    def save(self, pathname: str, content: str | None) -> None:
+        """
+        Record `content` as synced.  Call it after writing the local file: if
+        we die in between, the next start merges an edit twice-seen (merge3
+        applies it once), whereas a base newer than the file would make the
+        stale file look like an edit that reverts Overleaf.
+        """
+        if pathname in self._bases and self._bases[pathname] == content:
+            return
+        self._mkdir()
+        data = json.dumps({"path": pathname, "content": content}).encode()
+        target = self._file(pathname)
+        tmp = target.with_suffix(".tmp")
+        tmp.write_bytes(gzip.compress(data, compresslevel=1))
+        os.replace(tmp, target)
+        self._bases[pathname] = content
+
+    def forget(self, pathname: str) -> None:
+        self._bases.pop(pathname, None)
+        self._file(pathname).unlink(missing_ok=True)
+
+    def mark_initialized(self) -> None:
+        if not self.initialized:
+            self._mkdir()
+            self._marker.touch()
+            self.initialized = True
+
+    def set_aside(self, pathname: str, content: str) -> Path:
+        """Keep a copy of a local file about to be replaced; return its path."""
+        self._mkdir()
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        copy = self._root / "saved" / stamp / pathname
+        copy.parent.mkdir(parents=True, exist_ok=True)
+        copy.write_text(content, encoding="utf-8")
+        return copy
 
 
 # ---------------------------------------------------------------------------
@@ -772,6 +874,7 @@ class OverleafListener:
         self._lock = threading.Lock()
         self._docs: dict[str, dict] = {}  # doc_id → {content, version, path}
         self._ws: TrackingSocketIOClient | None = None
+        self._bases = BaseStore(self.output_dir, project_id)  # for a later two-way sync
 
     def _on_ot_update(self, args: list):
         payload = args[0] if args else {}
@@ -790,6 +893,7 @@ class OverleafListener:
             out_path = self.output_dir / state["path"]
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(state["content"], encoding="utf-8")
+            self._bases.save(state["path"], state["content"])
             label = (state["path"], state["version"], _ops_summary(ops))
 
         print(f"  {_ts()} overleaf→local  {label[0]}  v{label[1]}  ({label[2]})")
@@ -826,6 +930,7 @@ class OverleafListener:
             out_path = self.output_dir / pathname
             out_path.parent.mkdir(parents=True, exist_ok=True)
             out_path.write_text(content, encoding="utf-8")
+            self._bases.save(pathname, content)
             print(f"  {pathname:<45} v{version}  ({len(content)} chars)")
 
         print(f"\nListening for changes... (Ctrl-C to stop)\n")
@@ -867,11 +972,14 @@ class OverleafSync:
     def _accept_path(self, pathname: str) -> bool:
         return not self.tex_only or Path(pathname).suffix == ".tex"
 
-    def __init__(self, project_id: str, session_cookie: str, output_dir: str, tex_only: bool = False):
+    def __init__(self, project_id: str, session_cookie: str, output_dir: str, tex_only: bool = False,
+                 create_missing: bool = False):
         self.tex_only = tex_only
+        self.create_missing = create_missing
         self.project_id = project_id
         self.session_cookie = session_cookie
         self.output_dir = Path(output_dir)
+        self._bases = BaseStore(self.output_dir, project_id)
 
         self._lock = threading.Lock()
         # doc_id → {content, version, path}
@@ -934,6 +1042,8 @@ class OverleafSync:
                     inflight["done"].set()
                 if v is not None and v + 1 > state["version"]:
                     state["version"] = v + 1
+                if not state.get("inflight"):
+                    self._bases.save(state["path"], state["content"])
                 return
 
             # state["content"] is the server doc at state["version"] with our
@@ -965,6 +1075,8 @@ class OverleafSync:
                 _, remote_t = transform_x(local_ops, remote)
                 merged, note = apply_sharejs_ops(local, remote_t), ", merged with local edits"
             out_path.write_text(merged, encoding="utf-8")
+            # An op of ours still in flight may never reach the server.
+            self._bases.save(state["path"], inflight["base"] if inflight else state["content"])
             label = (state["path"], state["version"], _ops_summary(ops) + note)
 
         print(f"  {_ts()} overleaf→local  {label[0]}  v{label[1]}  ({label[2]})")
@@ -1113,7 +1225,15 @@ class OverleafSync:
 
     def _resync_doc(self, doc_id: str, ws) -> None:
         """Re-join doc_id and merge the local file onto the server content."""
-        lines, new_v = ws.join_doc(doc_id)
+        try:
+            lines, new_v = ws.join_doc(doc_id)
+        except Exception as e:
+            # E.g. the doc was deleted on Overleaf: a reconnect reads the
+            # project tree again and merges from before the failed op.
+            print(f"  {_ts()} [sync] {e}, reconnecting", flush=True)
+            self._ws_ready.clear()
+            ws.disconnect()
+            return
         server_content = "\n".join(lines)
         with self._lock:
             state = self._docs[doc_id]
@@ -1129,6 +1249,7 @@ class OverleafSync:
             state["content"] = server_content
             state["version"] = new_v
             out_path.write_text(merge3(base, local, server_content), encoding="utf-8")
+            self._bases.save(state["path"], server_content)
         print(f"  [sync] re-synced to server v{new_v}, local edits kept", flush=True)
 
     @staticmethod
@@ -1141,20 +1262,21 @@ class OverleafSync:
             or Path(name).suffix in {".swp", ".swo", ".swx"}
         )
 
-    def _local_text_paths(self, skip: set[str] = frozenset()) -> list[Path]:
+    def _local_text_paths(self, skip: set[str] = frozenset(), any_type: bool = False) -> list[Path]:
         """
-        Local UTF-8 documents, except the pathnames in `skip`, `.git`, editor
-        scratch files, build outputs and git-ignored files.  Binary assets
-        have a separate upload API.
+        Local UTF-8 documents, except the pathnames in `skip`, `.git`, our own
+        records, editor scratch files, build outputs and git-ignored files.
+        `any_type` includes those --tex-only leaves out.  Binary assets have a
+        separate upload API.
         """
         rel: dict[str, Path] = {}
         for dirpath, dirnames, filenames in os.walk(self.output_dir):
-            dirnames[:] = [d for d in dirnames if d != ".git"]
+            dirnames[:] = [d for d in dirnames if d not in (".git", STATE_DIR)]
             for name in filenames:
                 path = Path(dirpath) / name
                 pathname = path.relative_to(self.output_dir).as_posix()
                 if (pathname in skip or self._is_editor_scratch(name)
-                        or not self._accept_path(name) or not path.is_file()):
+                        or not (any_type or self._accept_path(name)) or not path.is_file()):
                     continue
                 try:
                     path.read_text(encoding="utf-8")
@@ -1186,23 +1308,47 @@ class OverleafSync:
                 self._folders[folder_path] = ws.create_folder(parent, parts[depth - 1])["_id"]
         doc = ws.create_doc(self._folders["/".join(parts[:-1])], parts[-1])
         self._remote_paths.add(pathname)
+        # The empty doc is the base: if the connection drops before the first
+        # push, the local content is an edit to push, not an unknown file.
+        self._bases.save(pathname, "")
         print(f"  {_ts()} created overleaf doc  {pathname}", flush=True)
         return doc["_id"]
 
     def _ensure_remote_docs(self, ws, project_data: dict, strict: bool) -> dict[str, str]:
         """
-        Create missing local text files in Overleaf before joining docs and
+        Create new local text files in Overleaf before joining docs and
         return {doc_id: pathname} for the whole project.  With `strict`
         (startup), a file that cannot be created stops the sync; otherwise
         (reconnect) it is reported and left out.
+
+        Unless create_missing is set, a file is not new, and is left alone, if
+        it was synced before (deleted or renamed on Overleaf since) or if the
+        folder has no sync record at all (it may be a leftover of an old copy).
         """
         self._folders = collect_folders_from_project(project_data)
         docs = collect_docs_from_project(project_data)
         self._remote_paths = set(docs.values())
+        for pathname in self._bases.paths() - self._remote_paths:
+            if not (self.output_dir / pathname).exists():
+                self._bases.forget(pathname)
+        if not self._bases.initialized and not self.create_missing:
+            for path in self._local_text_paths(skip=self._remote_paths, any_type=True):
+                try:
+                    self._bases.save(self._pathname(path), None)
+                except ValueError:
+                    pass  # escapes the output folder: reported below
         for path in sorted(self._local_text_paths()):
             try:
                 pathname = self._pathname(path)
-                if pathname not in self._remote_paths:
+                if pathname in self._remote_paths:
+                    continue
+                if pathname in self._bases and not self.create_missing:
+                    why = ("is not on Overleaf and this folder has no record of an earlier sync"
+                           if self._bases.get(pathname) is None else
+                           "was deleted or renamed on Overleaf")
+                    self._warn_once(f"held {pathname}", f"⚠ {pathname} {why}: kept locally, NOT synced "
+                                    f"(restart with --create-missing to create such files on Overleaf)")
+                else:
                     docs[self._create_remote_doc(ws, pathname)] = pathname
             except Exception as e:
                 if strict:
@@ -1225,6 +1371,8 @@ class OverleafSync:
                 return created
             with self._lock:
                 known = self._remote_paths | {s["path"] for s in self._docs.values()}
+            if not self.create_missing:
+                known |= self._bases.paths()  # held back by _ensure_remote_docs
             now = _time.monotonic()
             seen: set[str] = set()
             for path in sorted(self._local_text_paths(skip=known)):
@@ -1247,7 +1395,11 @@ class OverleafSync:
                     continue
                 self._retry_at.pop(pathname, None)
                 known.add(pathname)
-                lines, version = ws.join_doc(doc_id)
+                try:
+                    lines, version = ws.join_doc(doc_id)
+                except Exception as e:
+                    print(f"  {_ts()} [sync] {e}, reconnecting", flush=True)
+                    ws.disconnect()
                 if not ws.is_connected():
                     break  # the reconnect joins it from the refreshed project tree
                 with self._lock:
@@ -1297,6 +1449,10 @@ class OverleafSync:
         docs = self._ensure_remote_docs(ws, project_data, strict=initial)
         excluded = excluded_paths(self.output_dir, list(docs.values()))
 
+        with self._lock:
+            for doc_id in self._docs.keys() - docs.keys():
+                del self._docs[doc_id]  # deleted on Overleaf
+
         for doc_id, pathname in sorted(docs.items(), key=lambda x: x[1]):
             if not self._accept_path(pathname) or pathname in excluded:
                 continue
@@ -1305,52 +1461,51 @@ class OverleafSync:
             out_path = self.output_dir / pathname
             out_path.parent.mkdir(parents=True, exist_ok=True)
             with self._lock:
-                # Save the pre-disconnect content BEFORE overwriting it with
-                # server_content — we need it to detect stale local files.
-                old_state = self._docs.get(doc_id, {})
-                old_content = old_state.get("content", None)
-                # An unacked op may not have reached the server: merge from
-                # before it so it is re-pushed rather than silently dropped.
-                inflight = old_state.get("inflight")
-                merge_base = inflight["base"] if inflight else old_content
-
+                # The last content both sides had: in memory on a reconnect,
+                # on disk when the process just started, None if unknown.
+                old_state = self._docs.get(doc_id)
+                if old_state is None or old_state["path"] != pathname:
+                    base = self._bases.get(pathname)
+                elif old_state.get("inflight"):
+                    # An unacked op may not have reached the server: merge from
+                    # before it so it is re-pushed rather than silently dropped.
+                    base = old_state["inflight"]["base"]
+                else:
+                    base = old_state["content"]
+                # In-memory state = server content, so the poll loop diffs
+                # (server → merged local file) and pushes only local edits.
                 self._docs[doc_id] = {
                     "content": server_content,
                     "version": version,
                     "path": pathname,
                 }
-            # An existing local file may contain edits made while the sync was
-            # stopped, not just during a reconnect.  Never overwrite it merely
-            # because this is the initial connection.
-            if out_path.exists():
-                local_content = out_path.read_text(encoding="utf-8")
-                if local_content != server_content:
-                    if old_content is not None and local_content == old_content and not inflight:
-                        # Local file is stale — identical to the last synced state
-                        # before the disconnect.  Overwrite with the latest server
-                        # content; do NOT push old content to Overleaf.
-                        out_path.write_text(server_content, encoding="utf-8")
-                        print(f"  {_ts()} [sync] stale local {pathname} → updated to v{version}", flush=True)
-                    else:
-                        # Local differs from the pre-disconnect state, or there
-                        # is no saved base because the process just started.
-                        print(f"  {_ts()} [sync] local edit pending on {pathname} — preserving...", flush=True)
-                        if merge_base is not None:
-                            merged = merge3(merge_base, local_content, server_content)
-                        else:
-                            # At process startup there is no last-synced base.
-                            # Keeping the local file intact preserves its edits;
-                            # the poll loop will compute and push that full diff.
-                            merged = local_content
-                        # Keep in-memory state = server_content so the poll loop
-                        # will diff (server → merged) and push to Overleaf.
-                        out_path.write_text(merged, encoding="utf-8")
-                        print(f"  {_ts()} [sync] preserved local edits for {pathname}", flush=True)
-                    continue
-            out_path.write_text(server_content, encoding="utf-8")
-            if initial:
+                # Same lock as the state above: a coauthor's op must not land between
+                # the two, or the file would miss it and the next push revert it.
+                local = out_path.read_text(encoding="utf-8") if out_path.exists() else None
+                if local is None or local == server_content:
+                    merged, note = server_content, ""
+                elif base is None:
+                    # Stale file or offline edits?  Nothing tells: pushing could
+                    # revert coauthors' work, so Overleaf wins and nothing is lost.
+                    copy = self._bases.set_aside(pathname, local)
+                    merged = server_content
+                    note = (f"⚠ {pathname} differed from Overleaf, with no record of an earlier sync: "
+                            f"replaced by Overleaf's v{version}, local version saved as {copy} "
+                            f"(to push it, copy it back while the sync runs)")
+                elif local == base:
+                    merged, note = server_content, f"stale local {pathname} → updated to v{version}"
+                else:
+                    merged = merge3(base, local, server_content)
+                    note = f"local edits of {pathname} kept, merged with v{version}"
+                if merged != local:
+                    out_path.write_text(merged, encoding="utf-8")
+                self._bases.save(pathname, server_content)
+            if note:
+                print(f"  {_ts()} [sync] {note}", flush=True)
+            elif initial:
                 print(f"  {pathname:<45} v{version}  ({len(server_content)} chars)")
 
+        self._bases.mark_initialized()
         self._ws = ws
         self._ws_ready_at = _time.monotonic()
         self._ws_ready.set()
@@ -1430,6 +1585,9 @@ def main():
                         help="Path to a specific Firefox cookies.sqlite database")
     parser.add_argument("--tex-only", action="store_true",
                         help="Sync only files with the .tex extension (both directions)")
+    parser.add_argument("--create-missing", action="store_true",
+                        help="Create on Overleaf every local text file missing there, including files "
+                             "deleted there and files of a folder synced for the first time")
     parser.add_argument("--listen", action="store_true",
                         help="Passive mode: Overleaf → local folder, read-only")
     parser.add_argument("--output-dir", default=None,
@@ -1479,6 +1637,7 @@ def main():
             session_cookie=session_cookie,
             output_dir=args.output_dir,
             tex_only=args.tex_only,
+            create_missing=args.create_missing,
         ).run()
 
 

@@ -436,18 +436,24 @@ class SocketIOClient:
     def join_doc(self, doc_id: str) -> tuple[list[str], int]:
         """
         Send joinDoc and get document lines + version.
-        Returns (lines, version).
+        Returns (lines, version); a doc never written to has no lines.
+        Raises RuntimeError when the server refuses (e.g. the doc was deleted)
+        or does not answer: that must not be mistaken for an empty doc.
         """
         lines = []
         version = 0
+        error = "no answer"
         done = threading.Event()
 
         def on_ack(data):
-            nonlocal version
+            nonlocal version, error
             # data = [null, [lines...], version, ranges, ...]
             if data and len(data) >= 3:
                 lines.extend(data[1] or [])
                 version = data[2] or 0
+                error = None
+            else:
+                error = data[0] if data else "empty answer"
             done.set()
 
         self.send_event(
@@ -456,6 +462,8 @@ class SocketIOClient:
             callback=on_ack
         )
         done.wait(timeout=10)
+        if error is not None:
+            raise RuntimeError(f"could not join document {doc_id}: {error}")
         return lines, version
 
     def apply_insert(self, doc_id: str, position: int, text: str, version: int) -> bool:

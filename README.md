@@ -15,15 +15,33 @@ This project uses the Overleaf real-time collaboration protocol and speaks it di
 Early MVP. The core sync loop is fully working:
 
 - reads the current document state from Overleaf
-- creates missing remote folders and documents for local text files, including nested `\input` files,
-  at startup and for files created while it runs (scanned every 2 s)
+- creates remote folders and documents for new local text files, including nested `\input` files,
+  whether created while it runs (scanned every 2 s) or while it was stopped
 - applies agent edits via `applyOtUpdate` (insert / delete ops)
 - polls for remote changes and merges them locally
 - triggers LaTeX compile on demand
 
-Startup is non-destructive: an existing local file that differs from Overleaf
-is kept intact, and its diff is pushed after connecting. Reconnects instead
-use the saved pre-disconnect state for a three-way merge.
+### Starting on an existing folder
+
+The last synced content of each doc is kept in `<output-dir>/.overleaf-sync/` (never synced,
+ignored by git), so a restart does the same three-way merge as a reconnect:
+
+- 💤 Local file unchanged since the last sync: updated from Overleaf, nothing pushed.
+- ✏️ Edited offline: merged with the coauthors' edits, then pushed.
+- 🗑️ Doc deleted or renamed on Overleaf: not created again; the local file stays, with a warning, but is no longer synced.
+- 🌱 File created offline: created on Overleaf.
+
+Without that record (first sync of a folder, or last synced by a version that kept none), a stale
+file and an edited one look the same, so **Overleaf wins and nothing is pushed**:
+
+- A differing local file is saved as `.overleaf-sync/saved/<time>/<path>`, then replaced. To push
+  that version, copy it back while the sync runs.
+- A local file missing on Overleaf is reported and left alone.
+
+`--create-missing` creates every local text file that is missing on Overleaf, e.g. to
+fill a new project from a local folder.
+
+`python3 probe_startup.py` checks this live on a throwaway project.
 
 A local text file created while the sync runs is created on Overleaf once two
 scans in a row find it, so an editor's short-lived temporary file never gets there.
@@ -94,6 +112,7 @@ While a coauthor types, their ops are merged into the local file, never written 
 - 📥 A coauthor's op is transformed (ShareJS text OT, `transform_x`) past our in-flight op and past the unpushed local edits, then applied to the file.
 - 📤 A local change is sent as one `applyOtUpdate`; it is acknowledged by its stripped `{v, doc}` echo, not by the callback (which only means "queued"). One in flight per doc.
 - 🔁 If the push is rejected or never echoed: re-join the doc and 3-way merge the local file onto the server content.
+- 🤝 An identical edit on both sides (e.g. the folder was also updated by `git pull`) is applied once.
 
 ## Reconnect invariants (data-loss prevention)
 

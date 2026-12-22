@@ -1,4 +1,4 @@
-"""Startup must preserve local edits made while the sync was stopped."""
+"""Startup on a folder without sync record (see test_stale_startup.py for one with)."""
 
 from __future__ import annotations
 
@@ -74,24 +74,18 @@ def connect(tmp_path, monkeypatch, local: str | None, server: str, initial: bool
 
 
 @pytest.mark.parametrize("initial", [True, False])
-def test_connect_preserves_only_local_edit(tmp_path, monkeypatch, initial):
+def test_connect_without_base_never_pushes(tmp_path, monkeypatch, initial):
     sync = connect(tmp_path, monkeypatch, "local edit\n", "remote base\n", initial)
-    assert (tmp_path / "main.tex").read_text(encoding="utf-8") == "local edit\n"
-    assert sync._docs["d1"]["content"] == "remote base\n"
-    assert sync._collect_local_changes() == [("d1", "remote base\n", "local edit\n")]
+    assert (tmp_path / "main.tex").read_text(encoding="utf-8") == "remote base\n"
+    assert sync._collect_local_changes() == []
+    saved = list((tmp_path / ".overleaf-sync" / "saved").glob("*/main.tex"))
+    assert [p.read_text(encoding="utf-8") for p in saved] == ["local edit\n"]
 
 
 def test_startup_writes_remote_into_empty_folder(tmp_path, monkeypatch):
     sync = connect(tmp_path, monkeypatch, None, "remote base\n", initial=True)
     assert (tmp_path / "main.tex").read_text(encoding="utf-8") == "remote base\n"
     assert sync._collect_local_changes() == []
-
-
-def test_startup_keeps_local_file_as_the_base_for_its_first_push(tmp_path, monkeypatch):
-    sync = connect(tmp_path, monkeypatch, "local\nbase\n", "base\nremote\n", initial=True)
-    assert (tmp_path / "main.tex").read_text(encoding="utf-8") == "local\nbase\n"
-    assert sync._docs["d1"]["content"] == "base\nremote\n"
-    assert sync._collect_local_changes() == [("d1", "base\nremote\n", "local\nbase\n")]
 
 
 class NestedFakeWS(FakeWS):
@@ -110,7 +104,7 @@ class NestedFakeWS(FakeWS):
 
 
 def test_connect_creates_missing_local_docs_and_folders(tmp_path, monkeypatch):
-    sync = OverleafSync("project", "cookie", str(tmp_path))
+    sync = OverleafSync("project", "cookie", str(tmp_path), create_missing=True)
     (tmp_path / "main.tex").write_text("main\n", encoding="utf-8")
     for parent, name in [("gen", "stats.tex"), ("sections", "intro.tex")]:
         folder = tmp_path / parent
@@ -155,6 +149,6 @@ def test_connect_rejects_files_that_escape_output_dir(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "overleaf_cli", SimpleNamespace(OverleafSession=FakeSession))
     monkeypatch.setattr("overleaf_sync.TrackingSocketIOClient", NestedFakeWS)
     monkeypatch.setattr(NestedFakeWS, "server_content", "main\n")
-    monkeypatch.setattr(sync, "_local_text_paths", lambda: [tmp_path.parent / "outside.tex"])
+    monkeypatch.setattr(sync, "_local_text_paths", lambda **kw: [tmp_path.parent / "outside.tex"])
     with pytest.raises(ValueError, match="outside the output directory"):
         sync._connect_and_sync_state(initial=True)
